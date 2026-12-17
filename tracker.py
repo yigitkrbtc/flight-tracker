@@ -103,7 +103,12 @@ def http_post_json(url: str, payload: dict, timeout: int = 20) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def build_serpapi_params(spec: SearchSpec, api_key: str, max_layover_minutes: int) -> dict[str, str]:
+def build_serpapi_params(
+    spec: SearchSpec,
+    api_key: str,
+    max_layover_minutes: int,
+    max_total_duration_minutes: int = 1020,
+) -> dict[str, str]:
     """Build SerpApi multi-city Google Flights query parameters."""
     legs = [
         {
@@ -128,6 +133,7 @@ def build_serpapi_params(spec: SearchSpec, api_key: str, max_layover_minutes: in
         "adults": "1",
         "bags": "1",
         "layover_duration": f"45,{max_layover_minutes}",
+        "max_duration": str(max_total_duration_minutes),
         "api_key": api_key,
     }
 
@@ -149,10 +155,15 @@ def is_valid_option(
     max_layover_minutes: int,
     min_dep_hour: int = 0,
     check_dep_hour: bool = True,
+    max_total_duration_minutes: int = 1020,
 ) -> bool:
-    """Check layover durations and optional minimum departure hour."""
+    """Check total journey duration, layover durations, and optional minimum departure hour."""
     price = option.get("price")
     if not isinstance(price, (int, float)) or price <= 0:
+        return False
+
+    total_duration = option.get("total_duration")
+    if isinstance(total_duration, (int, float)) and total_duration > max_total_duration_minutes:
         return False
 
     for layover in option.get("layovers") or []:
@@ -170,10 +181,17 @@ def is_valid_option(
     return True
 
 
-def summarize_leg(flights: list[dict], layovers: list[dict]) -> dict:
-    """Extract compact route, airline, timing, and max-layover summary for a leg."""
+def summarize_leg(flights: list[dict], layovers: list[dict], total_duration: int | None = None) -> dict:
+    """Extract compact route, airline, timing, total duration, and max-layover summary for a leg."""
     if not flights:
-        return {"route": "?", "airlines": "?", "dep": "?", "arr": "?", "max_layover_min": 0}
+        return {
+            "route": "?",
+            "airlines": "?",
+            "dep": "?",
+            "arr": "?",
+            "max_layover_min": 0,
+            "total_duration_min": 0,
+        }
     first_dep = flights[0].get("departure_airport") or {}
     last_arr = flights[-1].get("arrival_airport") or {}
     airlines = sorted({f.get("airline", "") for f in flights if f.get("airline")})
@@ -188,6 +206,7 @@ def summarize_leg(flights: list[dict], layovers: list[dict]) -> dict:
         "airlines": ", ".join(airlines) or "?",
         "stops": len(layovers or []),
         "max_layover_min": max_layover,
+        "total_duration_min": int(total_duration) if isinstance(total_duration, (int, float)) else 0,
     }
 
 
@@ -213,12 +232,19 @@ def pick_best_candidate(
     max_price_try: int,
     drilldown_budget: list[int],
     fetch_fn=http_get_json,
+    max_total_duration_minutes: int = 1020,
 ) -> dict | None:
     """Select cheapest valid itinerary for a SearchSpec, optionally resolving return leg and baggage."""
     options = (initial_data.get("best_flights") or []) + (initial_data.get("other_flights") or [])
     valid = [
         opt for opt in options
-        if is_valid_option(opt, max_layover_minutes, spec.min_dep_hour, check_dep_hour=True)
+        if is_valid_option(
+            opt,
+            max_layover_minutes,
+            spec.min_dep_hour,
+            check_dep_hour=True,
+            max_total_duration_minutes=max_total_duration_minutes,
+        )
     ]
     if not valid:
         return None
@@ -234,20 +260,31 @@ def pick_best_candidate(
 
     for candidate in valid[:3]:
         cand_price = int(candidate["price"])
-        cand_out = summarize_leg(candidate.get("flights") or [], candidate.get("layovers") or [])
+        cand_out = summarize_leg(
+            candidate.get("flights") or [],
+            candidate.get("layovers") or [],
+            candidate.get("total_duration"),
+        )
         cand_booking = candidate.get("booking_token")
         dep_token = candidate.get("departure_token")
 
         # Multi-city responses often return departure_token on leg 1; resolve leg 2 only for promising fares.
         if dep_token and cand_price <= max_price_try + 3000 and drilldown_budget[0] > 0:
             drilldown_budget[0] -= 1
-            ret_params = build_serpapi_params(spec, api_key, max_layover_minutes)
+            ret_params = build_serpapi_params(
+                spec, api_key, max_layover_minutes, max_total_duration_minutes
+            )
             ret_params["departure_token"] = dep_token
             ret_data = fetch_fn(SERPAPI_URL, ret_params)
             ret_options = (ret_data.get("best_flights") or []) + (ret_data.get("other_flights") or [])
             valid_ret = [
                 opt for opt in ret_options
-                if is_valid_option(opt, max_layover_minutes, check_dep_hour=False)
+                if is_valid_option(
+                    opt,
+                    max_layover_minutes,
+                    check_dep_hour=False,
+                    max_total_duration_minutes=max_total_duration_minutes,
+                )
             ]
             if not valid_ret:
                 continue
@@ -255,7 +292,11 @@ def pick_best_candidate(
             chosen_ret = valid_ret[0]
             best = candidate
             outbound_summary = cand_out
-            return_summary = summarize_leg(chosen_ret.get("flights") or [], chosen_ret.get("layovers") or [])
+            return_summary = summarize_leg(
+                chosen_ret.get("flights") or [],
+                chosen_ret.get("layovers") or [],
+                chosen_ret.get("total_duration"),
+            )
             final_price = int(chosen_ret["price"])
             booking_token = chosen_ret.get("booking_token") or cand_booking
             google_url = (ret_data.get("search_metadata") or {}).get("google_flights_url", google_url)
@@ -310,25 +351,34 @@ def _fmt_layover(minutes: int) -> str:
     return f"{h}s {m}dk"
 
 
+def _fmt_duration(minutes: int) -> str:
+    if minutes <= 0:
+        return "?"
+    h, m = divmod(minutes, 60)
+    return f"{h}s {m}dk"
+
+
 def format_result_block(item: dict) -> str:
     """Format a single flight deal for Telegram HTML mode."""
     price_str = f"{item['price_try']:,} TL".replace(",", ".")
     out = item["outbound"]
+    out_total = f" | Toplam: {_fmt_duration(out.get('total_duration_min', 0))}" if out.get("total_duration_min") else ""
     lines = [
         f"• <b>{html.escape(item['label'])}</b> ({html.escape(item['out_date'])} → {html.escape(item['ret_date'])})",
         f"  Fiyat: <b>{price_str}</b> (Kabin bagajı dahil)",
         (
             f"  Gidiş: <code>{html.escape(out['route'])}</code> | "
             f"{html.escape(out['dep'])} → {html.escape(out['arr'])} | "
-            f"{html.escape(out['airlines'])} | Max aktarma: {_fmt_layover(out['max_layover_min'])}"
+            f"{html.escape(out['airlines'])}{out_total} | Aktarma: {_fmt_layover(out['max_layover_min'])}"
         ),
     ]
     if item.get("return_leg"):
         ret = item["return_leg"]
+        ret_total = f" | Toplam: {_fmt_duration(ret.get('total_duration_min', 0))}" if ret.get("total_duration_min") else ""
         lines.append(
             f"  Dönüş: <code>{html.escape(ret['route'])}</code> | "
             f"{html.escape(ret['dep'])} → {html.escape(ret['arr'])} | "
-            f"{html.escape(ret['airlines'])} | Max aktarma: {_fmt_layover(ret['max_layover_min'])}"
+            f"{html.escape(ret['airlines'])}{ret_total} | Aktarma: {_fmt_layover(ret['max_layover_min'])}"
         )
     if item.get("baggage"):
         bag_txt = " ; ".join(html.escape(b) for b in item["baggage"][:2])
@@ -374,6 +424,7 @@ def run_tracker(dry_run: bool = False, force_summary: bool = False) -> int:
     chat_id = env.get("TELEGRAM_CHAT_ID", "")
     max_price = int(env.get("MAX_PRICE_TRY", "40000"))
     max_layover = int(env.get("MAX_LAYOVER_MINUTES", "900"))
+    max_total_duration = int(env.get("MAX_TOTAL_DURATION_MINUTES", "1020"))
     send_daily_summary = force_summary or env.get("SEND_DAILY_SUMMARY", "true").lower() == "true"
     initial_drilldown_budget = int(env.get("MAX_DRILLDOWNS_PER_RUN", "4"))
     monthly_api_limit = int(env.get("MONTHLY_API_LIMIT", "245"))
@@ -414,12 +465,21 @@ def run_tracker(dry_run: bool = False, force_summary: bool = False) -> int:
     for spec in specs:
         try:
             base_calls += 1
-            data = http_get_json(SERPAPI_URL, build_serpapi_params(spec, api_key, max_layover))
+            data = http_get_json(
+                SERPAPI_URL,
+                build_serpapi_params(spec, api_key, max_layover, max_total_duration),
+            )
             if "error" in data:
                 errors.append(f"{spec.key}: {data['error']}")
                 continue
             item = pick_best_candidate(
-                spec, data, api_key, max_layover, max_price, drilldown_budget
+                spec,
+                data,
+                api_key,
+                max_layover,
+                max_price,
+                drilldown_budget,
+                max_total_duration_minutes=max_total_duration,
             )
             if item:
                 results.append(item)

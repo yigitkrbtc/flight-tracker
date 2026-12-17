@@ -30,22 +30,48 @@ class TrackerTests(unittest.TestCase):
     def test_layover_and_departure_hour_filters(self) -> None:
         valid_opt = {
             "price": 38500,
-            "layovers": [{"duration": 900, "id": "DOH"}],
+            "total_duration": 1005,  # 16h 45m
+            "layovers": [{"duration": 300, "id": "DOH"}],
             "flights": [{"departure_airport": {"time": "2027-03-05 22:15"}}],
         }
         too_early_opt = {
             "price": 35000,
+            "total_duration": 840,
             "layovers": [{"duration": 180, "id": "DOH"}],
             "flights": [{"departure_airport": {"time": "2027-03-05 21:50"}}],
         }
         long_layover_opt = {
             "price": 34000,
-            "layovers": [{"duration": 1020, "id": "AUH"}],  # 17 hours
+            "total_duration": 1000,
+            "layovers": [{"duration": 1020, "id": "AUH"}],  # 17 hours layover
             "flights": [{"departure_airport": {"time": "2027-03-05 23:10"}}],
         }
-        self.assertTrue(tracker.is_valid_option(valid_opt, max_layover_minutes=900, min_dep_hour=22))
-        self.assertFalse(tracker.is_valid_option(too_early_opt, max_layover_minutes=900, min_dep_hour=22))
-        self.assertFalse(tracker.is_valid_option(long_layover_opt, max_layover_minutes=900, min_dep_hour=22))
+        long_total_duration_opt = {
+            "price": 33000,
+            "total_duration": 1440,  # 24 hours total journey
+            "layovers": [{"duration": 600, "id": "AUH"}],
+            "flights": [{"departure_airport": {"time": "2027-03-05 23:10"}}],
+        }
+        self.assertTrue(
+            tracker.is_valid_option(
+                valid_opt, max_layover_minutes=900, max_total_duration_minutes=1020, min_dep_hour=22
+            )
+        )
+        self.assertFalse(
+            tracker.is_valid_option(
+                too_early_opt, max_layover_minutes=900, max_total_duration_minutes=1020, min_dep_hour=22
+            )
+        )
+        self.assertFalse(
+            tracker.is_valid_option(
+                long_layover_opt, max_layover_minutes=900, max_total_duration_minutes=1020, min_dep_hour=22
+            )
+        )
+        self.assertFalse(
+            tracker.is_valid_option(
+                long_total_duration_opt, max_layover_minutes=900, max_total_duration_minutes=1020, min_dep_hour=22
+            )
+        )
 
     def test_pick_best_candidate_resolves_return_and_baggage(self) -> None:
         spec = tracker.build_search_specs()[0]
