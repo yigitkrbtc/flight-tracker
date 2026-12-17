@@ -1,0 +1,179 @@
+"""Unit tests for Thailand flight tracker."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import tracker
+
+
+class TrackerTests(unittest.TestCase):
+    def test_build_search_specs_has_all_8_open_jaw_combinations(self) -> None:
+        specs = tracker.build_search_specs()
+        self.assertEqual(len(specs), 8)
+        for s in specs:
+            self.assertEqual(s.out_from, "IST")
+            self.assertEqual(s.ret_to, "IST")
+            self.assertNotEqual(s.out_to, s.ret_from)
+            if s.out_date == "2027-03-05":
+                self.assertEqual(s.out_times, "22,23")
+                self.assertEqual(s.min_dep_hour, 22)
+            else:
+                self.assertEqual(s.out_date, "2027-03-06")
+                self.assertEqual(s.min_dep_hour, 0)
+
+    def test_layover_and_departure_hour_filters(self) -> None:
+        valid_opt = {
+            "price": 38500,
+            "layovers": [{"duration": 900, "id": "DOH"}],
+            "flights": [{"departure_airport": {"time": "2027-03-05 22:15"}}],
+        }
+        too_early_opt = {
+            "price": 35000,
+            "layovers": [{"duration": 180, "id": "DOH"}],
+            "flights": [{"departure_airport": {"time": "2027-03-05 21:50"}}],
+        }
+        long_layover_opt = {
+            "price": 34000,
+            "layovers": [{"duration": 1020, "id": "AUH"}],  # 17 hours
+            "flights": [{"departure_airport": {"time": "2027-03-05 23:10"}}],
+        }
+        self.assertTrue(tracker.is_valid_option(valid_opt, max_layover_minutes=900, min_dep_hour=22))
+        self.assertFalse(tracker.is_valid_option(too_early_opt, max_layover_minutes=900, min_dep_hour=22))
+        self.assertFalse(tracker.is_valid_option(long_layover_opt, max_layover_minutes=900, min_dep_hour=22))
+
+    def test_pick_best_candidate_resolves_return_and_baggage(self) -> None:
+        spec = tracker.build_search_specs()[0]
+        initial = {
+            "search_metadata": {"google_flights_url": "https://www.google.com/travel/flights?q=init"},
+            "best_flights": [
+                {
+                    "price": 39500,
+                    "departure_token": "dep_tok_1",
+                    "layovers": [{"duration": 120, "id": "DOH"}],
+                    "flights": [
+                        {
+                            "airline": "Qatar Airways",
+                            "departure_airport": {"id": "IST", "time": "2027-03-05 23:05"},
+                            "arrival_airport": {"id": "DOH", "time": "2027-03-06 03:20"},
+                        },
+                        {
+                            "airline": "Qatar Airways",
+                            "departure_airport": {"id": "DOH", "time": "2027-03-06 05:20"},
+                            "arrival_airport": {"id": "BKK", "time": "2027-03-06 16:00"},
+                        },
+                    ],
+                }
+            ],
+        }
+
+        def fake_fetch(_url: str, params: dict) -> dict:
+            if params.get("departure_token") == "dep_tok_1":
+                return {
+                    "search_metadata": {"google_flights_url": "https://www.google.com/travel/flights?q=final"},
+                    "best_flights": [
+                        {
+                            "price": 38900,
+                            "booking_token": "book_tok_1",
+                            "layovers": [{"duration": 180, "id": "DOH"}],
+                            "flights": [
+                                {
+                                    "airline": "Qatar Airways",
+                                    "departure_airport": {"id": "HKT", "time": "2027-03-13 09:00"},
+                                    "arrival_airport": {"id": "IST", "time": "2027-03-13 19:30"},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            if params.get("booking_token") == "book_tok_1":
+                return {
+                    "booking_options": [
+                        {
+                            "together": {
+                                "book_with": "Qatar Airways",
+                                "price": 38900,
+                                "baggage_prices": ["1 free carry-on", "25kg checked bag included"],
+                            }
+                        }
+                    ]
+                }
+            raise AssertionError(f"Unexpected params: {params}")
+
+        budget = [4]
+        picked = tracker.pick_best_candidate(
+            spec,
+            initial,
+            api_key="test",
+            max_layover_minutes=900,
+            max_price_try=40000,
+            drilldown_budget=budget,
+            fetch_fn=fake_fetch,
+        )
+        self.assertIsNotNone(picked)
+        assert picked is not None
+        self.assertEqual(picked["price_try"], 38900)
+        self.assertEqual(picked["return_leg"]["route"], "HKT→IST")
+        self.assertTrue(any("25kg checked bag" in b for b in picked["baggage"]))
+        self.assertEqual(budget[0], 2)
+
+        msg = tracker.format_result_block(picked)
+        self.assertIn("38.900 TL", msg)
+        self.assertIn("25kg checked bag included", msg)
+
+    def test_monthly_quota_guard_skips_when_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            month_key = datetime.now().strftime("%Y-%m")
+            (tmp_dir / ".env").write_text(
+                "SERPAPI_API_KEY=real_key\nMONTHLY_API_LIMIT=245\n",
+                encoding="utf-8",
+            )
+            (tmp_dir / "history.json").write_text(
+                json.dumps({"monthly_api_calls": {month_key: 240}}),
+                encoding="utf-8",
+            )
+            with patch.object(tracker, "BASE_DIR", tmp_dir), patch.object(
+                tracker, "http_get_json"
+            ) as mock_get:
+                rc = tracker.run_tracker(dry_run=False, force_summary=False)
+            self.assertEqual(rc, 0)
+            mock_get.assert_not_called()
+
+    def test_daily_summary_sent_only_once_per_day_above_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / ".env").write_text(
+                "SERPAPI_API_KEY=real_key\nTELEGRAM_BOT_TOKEN=tok\nTELEGRAM_CHAT_ID=123\nMAX_PRICE_TRY=40000\n",
+                encoding="utf-8",
+            )
+            sample_resp = {
+                "best_flights": [
+                    {
+                        "price": 45000,
+                        "layovers": [{"duration": 120}],
+                        "flights": [
+                            {
+                                "airline": "TK",
+                                "departure_airport": {"id": "IST", "time": "2027-03-05 23:30"},
+                                "arrival_airport": {"id": "BKK", "time": "2027-03-06 14:00"},
+                            }
+                        ],
+                    }
+                ]
+            }
+            with patch.object(tracker, "BASE_DIR", tmp_dir), patch.object(
+                tracker, "http_get_json", return_value=sample_resp
+            ), patch.object(tracker, "send_telegram") as mock_tg:
+                tracker.run_tracker(dry_run=False, force_summary=False)
+                tracker.run_tracker(dry_run=False, force_summary=False)
+            self.assertEqual(mock_tg.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

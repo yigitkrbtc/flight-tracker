@@ -1,0 +1,51 @@
+name: Thailand Flight Tracker
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_summary:
+        description: "Send Telegram summary even if price is above threshold"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  track:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore and save tracker history
+        uses: actions/cache@v4
+        with:
+          path: history.json
+          key: tracker-history-${{ github.run_id }}
+          restore-keys: |
+            tracker-history-
+
+      - name: Run unit tests
+        run: python -m unittest discover -v
+
+      - name: Run flight tracker
+        env:
+          SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MAX_PRICE_TRY: "40000"
+          MAX_LAYOVER_MINUTES: "900"
+          SEND_DAILY_SUMMARY: "true"
+          MAX_DRILLDOWNS_PER_RUN: "4"
+          MONTHLY_API_LIMIT: "245"
+        run: |
+          if [ "${{ inputs.force_summary }}" = "true" ]; then
+            python tracker.py --summary
+          else
+            python tracker.py
+          fi
