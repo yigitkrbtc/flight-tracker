@@ -30,7 +30,7 @@ class TrackerTests(unittest.TestCase):
     def test_layover_and_departure_hour_filters(self) -> None:
         valid_opt = {
             "price": 38500,
-            "total_duration": 1005,  # 16h 45m
+            "total_duration": 1019,  # 16h 59m (allowed)
             "layovers": [{"duration": 300, "id": "DOH"}],
             "flights": [{"departure_airport": {"time": "2027-03-05 22:15"}}],
         }
@@ -46,30 +46,30 @@ class TrackerTests(unittest.TestCase):
             "layovers": [{"duration": 1020, "id": "AUH"}],  # 17 hours layover
             "flights": [{"departure_airport": {"time": "2027-03-05 23:10"}}],
         }
-        long_total_duration_opt = {
+        exactly_17h_opt = {
             "price": 33000,
-            "total_duration": 1440,  # 24 hours total journey
-            "layovers": [{"duration": 600, "id": "AUH"}],
+            "total_duration": 1020,  # 17h 00m (rejected: 17h and above)
+            "layovers": [{"duration": 300, "id": "AUH"}],
             "flights": [{"departure_airport": {"time": "2027-03-05 23:10"}}],
         }
         self.assertTrue(
             tracker.is_valid_option(
-                valid_opt, max_layover_minutes=900, max_total_duration_minutes=1020, min_dep_hour=22
+                valid_opt, max_layover_minutes=900, max_total_duration_minutes=1019, min_dep_hour=22
             )
         )
         self.assertFalse(
             tracker.is_valid_option(
-                too_early_opt, max_layover_minutes=900, max_total_duration_minutes=1020, min_dep_hour=22
+                too_early_opt, max_layover_minutes=900, max_total_duration_minutes=1019, min_dep_hour=22
             )
         )
         self.assertFalse(
             tracker.is_valid_option(
-                long_layover_opt, max_layover_minutes=900, max_total_duration_minutes=1020, min_dep_hour=22
+                long_layover_opt, max_layover_minutes=900, max_total_duration_minutes=1019, min_dep_hour=22
             )
         )
         self.assertFalse(
             tracker.is_valid_option(
-                long_total_duration_opt, max_layover_minutes=900, max_total_duration_minutes=1020, min_dep_hour=22
+                exactly_17h_opt, max_layover_minutes=900, max_total_duration_minutes=1019, min_dep_hour=22
             )
         )
 

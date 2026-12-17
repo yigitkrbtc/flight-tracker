@@ -107,7 +107,7 @@ def build_serpapi_params(
     spec: SearchSpec,
     api_key: str,
     max_layover_minutes: int,
-    max_total_duration_minutes: int = 1020,
+    max_total_duration_minutes: int = 1019,
 ) -> dict[str, str]:
     """Build SerpApi multi-city Google Flights query parameters."""
     legs = [
@@ -155,7 +155,7 @@ def is_valid_option(
     max_layover_minutes: int,
     min_dep_hour: int = 0,
     check_dep_hour: bool = True,
-    max_total_duration_minutes: int = 1020,
+    max_total_duration_minutes: int = 1019,
 ) -> bool:
     """Check total journey duration, layover durations, and optional minimum departure hour."""
     price = option.get("price")
@@ -232,7 +232,7 @@ def pick_best_candidate(
     max_price_try: int,
     drilldown_budget: list[int],
     fetch_fn=http_get_json,
-    max_total_duration_minutes: int = 1020,
+    max_total_duration_minutes: int = 1019,
 ) -> dict | None:
     """Select cheapest valid itinerary for a SearchSpec, optionally resolving return leg and baggage."""
     options = (initial_data.get("best_flights") or []) + (initial_data.get("other_flights") or [])
@@ -424,7 +424,7 @@ def run_tracker(dry_run: bool = False, force_summary: bool = False) -> int:
     chat_id = env.get("TELEGRAM_CHAT_ID", "")
     max_price = int(env.get("MAX_PRICE_TRY", "40000"))
     max_layover = int(env.get("MAX_LAYOVER_MINUTES", "900"))
-    max_total_duration = int(env.get("MAX_TOTAL_DURATION_MINUTES", "1020"))
+    max_total_duration = int(env.get("MAX_TOTAL_DURATION_MINUTES", "1019"))
     send_daily_summary = force_summary or env.get("SEND_DAILY_SUMMARY", "true").lower() == "true"
     initial_drilldown_budget = int(env.get("MAX_DRILLDOWNS_PER_RUN", "4"))
     monthly_api_limit = int(env.get("MONTHLY_API_LIMIT", "245"))
