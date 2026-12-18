@@ -449,24 +449,11 @@ def _query_fast_flights_leg(
 ) -> dict | None:
     from fast_flights import FlightQuery, Passengers, create_query, get_flights
 
-    fq_kwargs: dict = {
-        "date": date_str,
-        "from_airport": from_airport,
-        "to_airport": to_airport,
-        "max_duration_minutes": max_total_duration,
-        "min_layover_minutes": 45,
-        "max_layover_minutes": max_layover,
-    }
-    if min_dep_hour > 0:
-        fq_kwargs["earliest_departure_hour"] = min_dep_hour
-
     query = create_query(
-        flights=[FlightQuery(**fq_kwargs)],
+        flights=[FlightQuery(date=date_str, from_airport=from_airport, to_airport=to_airport)],
         trip="one-way",
         passengers=Passengers(adults=1),
-        language="tr",
         currency="TRY",
-        carry_on_bags=1,
     )
     res = get_flights(query)
     valid = []
