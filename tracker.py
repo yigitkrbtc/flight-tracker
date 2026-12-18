@@ -440,6 +440,19 @@ def combine_fast_pair(spec: SearchSpec, outbound: dict, return_leg: dict, url: s
     }
 
 
+def _describe_google_page(html_text: str) -> str:
+    """Short diagnostic of what Google returned (consent wall, captcha, empty...)."""
+    if not html_text:
+        return "page=empty"
+    lower = html_text.lower()
+    title = ""
+    if "<title>" in lower:
+        start = lower.index("<title>") + 7
+        title = html_text[start : lower.find("</title>", start)][:60]
+    markers = [m for m in ("consent.google", "unusual traffic", "captcha", "ds:1") if m in lower]
+    return f"page_len={len(html_text)} title={title!r} markers={markers}"
+
+
 def _query_fast_flights_leg(
     from_airport: str,
     to_airport: str,
@@ -448,7 +461,8 @@ def _query_fast_flights_leg(
     max_layover: int,
     max_total_duration: int,
 ) -> dict | None:
-    from fast_flights import FlightQuery, Passengers, create_query, get_flights
+    from fast_flights import FlightQuery, Passengers, create_query, fetch_flights_html
+    from fast_flights.parser import parse
 
     query = create_query(
         flights=[FlightQuery(date=date_str, from_airport=from_airport, to_airport=to_airport)],
@@ -460,11 +474,13 @@ def _query_fast_flights_leg(
     res = None
     last_exc: Exception | None = None
     for attempt in range(2):
+        html_text = ""
         try:
-            res = get_flights(query)
+            html_text = fetch_flights_html(query)
+            res = parse(html_text)
             break
-        except (AttributeError, IndexError, Exception) as exc:  # noqa: BLE001
-            last_exc = exc
+        except Exception as exc:  # noqa: BLE001
+            last_exc = RuntimeError(f"{type(exc).__name__}: {exc} | {_describe_google_page(html_text)}")
             if attempt == 0:
                 time.sleep(2.0)
     if res is None:
