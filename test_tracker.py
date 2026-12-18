@@ -6,6 +6,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -155,7 +156,7 @@ class TrackerTests(unittest.TestCase):
     def test_monthly_quota_guard_skips_when_exhausted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
-            month_key = datetime.now().strftime("%Y-%m")
+            month_key = tracker.now_trt().strftime("%Y-%m")
             (tmp_dir / ".env").write_text(
                 "SERPAPI_API_KEY=real_key\nMONTHLY_API_LIMIT=245\n",
                 encoding="utf-8",
@@ -198,6 +199,167 @@ class TrackerTests(unittest.TestCase):
             ), patch.object(tracker, "send_telegram") as mock_tg:
                 tracker.run_tracker(dry_run=False, force_summary=False)
                 tracker.run_tracker(dry_run=False, force_summary=False)
+            self.assertEqual(mock_tg.call_count, 1)
+
+    def test_fast_flights_leg_duration_and_open_jaw_pairing(self) -> None:
+        def _seg(frm, to, dep_d, dep_t, arr_d, arr_t, dur):
+            return SimpleNamespace(
+                from_airport=SimpleNamespace(code=frm),
+                to_airport=SimpleNamespace(code=to),
+                departure=SimpleNamespace(date=dep_d, time=dep_t),
+                arrival=SimpleNamespace(date=arr_d, time=arr_t),
+                duration=dur,
+            )
+
+        # Valid outbound: 2027-03-05 22:30 -> 04:00 (+1) -> 06:00 -> 14:00 (2h layover + 11h fly = 780m)
+        good_out = SimpleNamespace(
+            price=18000,
+            airlines=["Air Astana"],
+            flights=[
+                _seg("IST", "ALA", (2027, 3, 5), (22, 30), (2027, 3, 6), (4, 0), 330),
+                _seg("ALA", "BKK", (2027, 3, 6), (6, 0), (2027, 3, 6), (14, 0), 330),
+            ],
+        )
+        # Invalid return: 16h Delhi layover -> 1765m total (> 1019m)
+        long_ret = SimpleNamespace(
+            price=19000,
+            airlines=["IndiGo"],
+            flights=[
+                _seg("HKT", "DEL", (2027, 3, 13), (11, 50), (2027, 3, 13), (15, 20), 270),
+                _seg("DEL", "IST", (2027, 3, 14), (7, 20), (2027, 3, 14), (13, 15), 535),
+            ],
+        )
+        # Valid return: 5h 05m layover + 710m fly = 1015m (<= 1019m)
+        good_ret = SimpleNamespace(
+            price=21500,
+            airlines=["THAI"],
+            flights=[
+                _seg("HKT", "BKK", (2027, 3, 13), (17, 10), (2027, 3, 13), (18, 40), 90),
+                _seg("BKK", "IST", (2027, 3, 13), (23, 45), (2027, 3, 14), (6, 5), 620),
+            ],
+        )
+
+        parsed_out = tracker.parse_fast_flight(good_out, max_layover_minutes=900, max_total_duration_minutes=1019, min_dep_hour=22)
+        self.assertIsNotNone(parsed_out)
+        assert parsed_out is not None
+        self.assertEqual(parsed_out["total_duration_min"], 780)
+        self.assertEqual(parsed_out["max_layover_min"], 120)
+
+        self.assertIsNone(
+            tracker.parse_fast_flight(long_ret, max_layover_minutes=900, max_total_duration_minutes=1019, min_dep_hour=0)
+        )
+        parsed_ret = tracker.parse_fast_flight(good_ret, max_layover_minutes=900, max_total_duration_minutes=1019, min_dep_hour=0)
+        self.assertIsNotNone(parsed_ret)
+        assert parsed_ret is not None
+        self.assertEqual(parsed_ret["total_duration_min"], 1015)
+
+        spec = tracker.build_search_specs()[0]  # IST->BKK 03-05 / HKT->IST 03-13
+        combined = tracker.combine_fast_pair(spec, parsed_out, parsed_ret)
+        self.assertEqual(combined["price_try"], 39500)
+        self.assertEqual(combined["outbound"]["route"], "IST→BKK")
+        self.assertEqual(combined["return_leg"]["route"], "HKT→IST")
+        self.assertIn("2x tek yön", tracker.format_result_block(combined))
+
+        zero_price = SimpleNamespace(price=0, airlines=["X"], flights=good_out.flights)
+        self.assertIsNone(tracker.parse_fast_flight(zero_price, 900, 1019, 0))
+
+    def test_fetch_fast_flights_deduplicates_8_legs_and_isolates_history(self) -> None:
+        calls: list[tuple[str, str, str]] = []
+
+        def fake_leg_fetcher(frm, to, date_str, min_dep, max_lay, max_dur):
+            calls.append((frm, to, date_str))
+            return {
+                "price_try": 18000 if frm == "IST" else 20000,
+                "route": f"{frm}→{to}",
+                "dep": f"{date_str} 22:30",
+                "arr": f"{date_str} 14:00",
+                "airlines": "TestAir",
+                "stops": 1,
+                "max_layover_min": 120,
+                "total_duration_min": 780,
+            }
+
+        specs = tracker.build_search_specs()
+        errors: list[str] = []
+        results = tracker.fetch_fast_flights_results(specs, 900, 1019, errors, leg_fetcher=fake_leg_fetcher)
+        self.assertEqual(len(calls), 8)
+        self.assertEqual(len(results), 8)
+        self.assertEqual(errors, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / ".env").write_text(
+                "SERPAPI_API_KEY=real_key\nTELEGRAM_BOT_TOKEN=bot_tok\nTELEGRAM_CHAT_ID=123\nMAX_PRICE_TRY=40000\n",
+                encoding="utf-8",
+            )
+            serp_resp = {
+                "best_flights": [
+                    {
+                        "price": 36000,
+                        "total_duration": 840,
+                        "layovers": [{"duration": 120, "id": "DOH"}],
+                        "flights": [
+                            {"airline": "Qatar", "departure_airport": {"id": "IST", "time": "2027-03-05 22:15"}, "arrival_airport": {"id": "BKK", "time": "2027-03-06 14:15"}},
+                        ],
+                    }
+                ]
+            }
+            high_fast_leg = {
+                "price_try": 22000,
+                "route": "IST→BKK",
+                "dep": "2027-03-05 22:30",
+                "arr": "2027-03-06 14:00",
+                "airlines": "TestAir",
+                "stops": 1,
+                "max_layover_min": 120,
+                "total_duration_min": 780,
+            }
+            with patch.object(tracker, "BASE_DIR", tmp_dir), patch.object(
+                tracker, "http_get_json", return_value=serp_resp
+            ), patch.object(tracker, "_query_fast_flights_leg", return_value=high_fast_leg), patch.object(
+                tracker, "send_telegram"
+            ) as mock_tg:
+                tracker.run_tracker(dry_run=False, force_summary=False, source="serpapi")
+                tracker.run_tracker(dry_run=False, force_summary=False, source="fast")
+
+            history = tracker.load_history(tmp_dir / "history.json")
+            self.assertIn(specs[0].key, history["last_alerted_price"])
+            self.assertEqual(history["last_alerted_price"][specs[0].key], 36000)
+            self.assertEqual(mock_tg.call_count, 2)
+
+    def test_telegram_failure_does_not_commit_alert_or_summary_and_errors_do_not_silence_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / ".env").write_text(
+                "SERPAPI_API_KEY=real_key\nTELEGRAM_BOT_TOKEN=bot_tok\nTELEGRAM_CHAT_ID=123\nMAX_PRICE_TRY=40000\n",
+                encoding="utf-8",
+            )
+            high_fast_leg = {
+                "price_try": 22000,
+                "route": "IST→BKK",
+                "dep": "2027-03-05 22:30",
+                "arr": "2027-03-06 14:00",
+                "airlines": "TestAir",
+                "stops": 1,
+                "max_layover_min": 120,
+                "total_duration_min": 780,
+            }
+            with patch.object(tracker, "BASE_DIR", tmp_dir), patch.object(
+                tracker, "_query_fast_flights_leg", return_value=high_fast_leg
+            ), patch.object(tracker, "send_telegram", side_effect=RuntimeError("tg down")):
+                tracker.run_tracker(dry_run=False, force_summary=False, source="fast")
+
+            history = tracker.load_history(tmp_dir / "history.json")
+            self.assertNotIn("fast", history["last_summary_dates"])
+            self.assertTrue(any("telegram_send" in e for e in history["runs"][-1]["errors"]))
+
+            with patch.object(tracker, "BASE_DIR", tmp_dir), patch.object(
+                tracker, "_query_fast_flights_leg", side_effect=RuntimeError("rate limit")
+            ), patch.object(tracker, "send_telegram") as mock_tg:
+                tracker.run_tracker(dry_run=False, force_summary=False, source="fast")
+
+            history2 = tracker.load_history(tmp_dir / "history.json")
+            self.assertNotIn("fast", history2["last_summary_dates"])
             self.assertEqual(mock_tg.call_count, 1)
 
 

@@ -8,15 +8,14 @@
 - **Çapraz Rotalar (8 kombinasyon):**
   - `İstanbul → Bangkok` gidiş / `Phuket → İstanbul` dönüş
   - `İstanbul → Phuket` gidiş / `Bangkok → İstanbul` dönüş
-- **Maksimum Aktarma:** `15 saat` (`900 dk`)
+- **Maksimum Aktarma / Toplam Süre:** Aktarma `≤ 15 saat` (`900 dk`), toplam yolculuk `< 17 saat` (`1019 dk`)
 - **Hedef Fiyat:** `≤ 40.000 TL` (`MAX_PRICE_TRY` ile değiştirilebilir)
 - **Bagaj:** Kabin bagajı (`bags=1`) zorunlu; hedef fiyata yaklaşan biletlerde `booking_token` üzerinden uçak altı bagaj bilgisi de çekilir.
 
-## Neden Haftada 6 Kez (Günde 2–3 Kez Seçili Günlerde)?
-- Uluslararası havayolu tarifeleri **ATPCO** üzerinden saatlik güncellenir; modern dinamik fiyatlandırmada tek bir "sihirli saat" yoktur ancak **hafta sonu yüksek talep + ATPCO Cumartesi gece bakım penceresi** nedeniyle hafta sonunu (ve Pzt/Cum'u) atlayıp **hafta ortasına (Salı–Çarşamba–Perşembe)** odaklanmak ücretsiz kotayı en verimli şekilde kullanır.
-- **Varsayılan plan (`Midweek2x`):** Salı, Çarşamba, Perşembe günleri **05:15** (gece PNR iptalleri/envanter yenilenmesi) ve **15:30** (Avrupa/Orta Doğu rakip fiyat eşitlemesi) → **6 çalıştırma/hafta ≈ 208 arama/ay** (SerpApi'nin 250/ay ücretsiz kotasının içinde kalır, ~42 arama bagaj detayı ve manuel test için yedekte kalır).
-- **Alternatif (`TueWed3x`):** Salı ve Çarşamba günleri **05:15, 15:30, 22:30** (günde 3 kez, yine haftada 6 çalıştırma).
-- **Spam Koruması:** Fiyat `≤ 40.000 TL` ise **anında 🔥 alarmı** gelir; eşiğin üstündeyse günde en fazla **1 kez** özet mesajı atılır.
+## Hibrit Mimari (`fast-flights` + `SerpApi`)
+- **`fast-flights` (`--source fast`, kotasız):** 8 kombinasyon için 8 benzersiz tek yön bacak (4 gidiş + 4 dönüş) sorgular ve çapraz eşleştirir. Her gün 3 kez (`08:00`, `14:00`, `21:00` TRT) + Telegram `/ara` komutuyla sınırsız çalışır.
+- **`SerpApi` (`--source serpapi`, tek bilet `multi-city`):** Aylık 250 ücretsiz kota (`MONTHLY_API_LIMIT=245` güvenlik sınırı). Kalan Aralık kotasını değerlendirmek için günde 2 kez (`06:00`, `15:30` TRT) çalışır; Ocak'tan itibaren `.github/workflows/track.yml` içinde günde 1 kez (`30 12 * * *`) bırakarak 250 kotayı ay geneline yayabilirsiniz.
+- **Spam Koruması:** İki kaynağın alarm ve günlük özet geçmişi (`history.json`) ayrı tutulur; fiyat `≤ 40.000 TL` ise anında 🔥 alarmı, eşiğin üstündeyse kaynak başına günde en fazla 1 özet gönderilir.
 
 ## Kurulum
 
@@ -32,32 +31,29 @@
 ### 3. `.env` Dosyasını Oluştur ve Test Et
 ```powershell
 Copy-Item .env.example .env
-python tracker.py --summary
+pip install "fast-flights>=3.1.0"
+python tracker.py --source fast --summary
+python tracker.py --source serpapi --summary
 ```
 
 ### 4. Otomatik Zamanlamayı Kur
-#### Seçenek A: PC Kapalıyken Bulutta Tam Zamanında (`cron-job.org` + GitHub Actions)
-1. GitHub'da **Private** bir repo oluştur ve bu klasörü (`tracker.py`, `test_tracker.py`, `.gitignore`, `.github/workflows/track.yml`) `main` dalına yükle (`.env` otomatik dışlanır).
+#### Seçenek A: GitHub Actions (Hibrit Cron) + Telegram `/ara` (Cloudflare Workers)
+1. GitHub'da **Private** bir repo oluştur ve bu klasörü (`main` dalına) yükle (`.env` otomatik dışlanır).
 2. GitHub repo **Settings → Secrets and variables → Actions → New repository secret** altına 3 secret ekle:
    - `SERPAPI_API_KEY`
    - `TELEGRAM_BOT_TOKEN`
    - `TELEGRAM_CHAT_ID`
-3. GitHub **Settings → Developer settings → Personal access tokens → Fine-grained tokens** üzerinden sadece bu repoya **Actions: Read and write** yetkili bir token üret.
-4. `https://cron-job.org` ücretsiz hesabında **2 görev** oluştur (Saat dilimi: `Europe/Istanbul`, Günler: **Salı, Çarşamba, Perşembe**, Saatler: `05:15` ve `15:30`):
-   - **URL:** `https://api.github.com/repos/<KULLANICI>/<REPO>/actions/workflows/track.yml/dispatches`
-   - **Method:** `POST`
-   - **Headers:**
-     - `Accept: application/vnd.github+json`
-     - `Authorization: Bearer <GITHUB_TOKEN>`
-     - `X-GitHub-Api-Version: 2022-11-28`
-   - **Body:** `{"ref":"main"}`
+3. `.github/workflows/track.yml` otomatik olarak `fast-flights` (günde 3x) ve `SerpApi` (günde 2x) çalıştırır.
+4. **Telegram `/ara` komutu için (Cloudflare Workers ücretsiz):**
+   - `cloudflare-worker/worker.js` kodunu Cloudflare Dashboard → Workers & Pages → Create Worker içine yapıştır.
+   - Worker **Settings → Variables and Secrets** altına `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` (rastgele uzun bir parola), `ALLOWED_CHAT_ID`, `GITHUB_TOKEN` (Fine-grained PAT, *Actions: Read and write*), `GITHUB_REPO` (`kullanici/repo`) ekle.
+   - Telegram webhook'u bağla:
+     ```powershell
+     curl.exe -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" -d "url=https://<WORKER_URL>" -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>"
+     ```
 
 #### Seçenek B: Yerel Windows Görev Zamanlayıcı
-Varsayılan (Salı, Çarşamba, Perşembe günde 2 kez):
+Varsayılan (her gün 3 kez kotasız `fast-flights`):
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup_schedule.ps1
-```
-Salı & Çarşamba günde 3 kez istersen:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\setup_schedule.ps1 -Mode TueWed3x
 ```

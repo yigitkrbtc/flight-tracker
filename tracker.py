@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import html
 import json
 import os
@@ -13,6 +13,11 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
+    ZoneInfoNotFoundError = Exception
 
 BASE_DIR = Path(__file__).resolve().parent
 SERPAPI_URL = "https://serpapi.com/search.json"
@@ -344,6 +349,185 @@ def _count_calls(drilldown_budget: list[int], initial_budget: int, base_calls: i
     return base_calls + max(0, initial_budget - drilldown_budget[0])
 
 
+def now_trt() -> datetime:
+    """Return current time in Europe/Istanbul (UTC+3)."""
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo("Europe/Istanbul"))
+        except ZoneInfoNotFoundError:
+            pass
+    return datetime.now(timezone(timedelta(hours=3)))
+
+
+def _fmt_dt(date_tuple: tuple[int, int, int], time_tuple: tuple[int, int]) -> str:
+    return f"{date_tuple[0]:04d}-{date_tuple[1]:02d}-{date_tuple[2]:02d} {time_tuple[0]:02d}:{time_tuple[1]:02d}"
+
+
+def parse_fast_flight(
+    flight_obj,
+    max_layover_minutes: int,
+    max_total_duration_minutes: int,
+    min_dep_hour: int = 0,
+    min_layover_minutes: int = 0,
+) -> dict | None:
+    """Validate and summarize a fast-flights one-way Flights object."""
+    price = getattr(flight_obj, "price", None)
+    if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
+        return None
+
+    segments = getattr(flight_obj, "flights", None) or []
+    if not segments:
+        return None
+
+    try:
+        first_dep = segments[0].departure
+        if min_dep_hour > 0 and first_dep.time[0] < min_dep_hour:
+            return None
+
+        fly_minutes = 0
+        layovers: list[int] = []
+        for idx, seg in enumerate(segments):
+            dur = getattr(seg, "duration", 0)
+            if isinstance(dur, bool) or not isinstance(dur, (int, float)) or dur <= 0:
+                return None
+            fly_minutes += int(dur)
+            if idx + 1 < len(segments):
+                prev_arr = datetime(*seg.arrival.date, *seg.arrival.time)
+                next_dep = datetime(*segments[idx + 1].departure.date, *segments[idx + 1].departure.time)
+                layover_min = int((next_dep - prev_arr).total_seconds() // 60)
+                if layover_min < min_layover_minutes or layover_min > max_layover_minutes:
+                    return None
+                layovers.append(layover_min)
+
+        total_duration_min = fly_minutes + sum(layovers)
+        if total_duration_min > max_total_duration_minutes:
+            return None
+
+        last_arr = segments[-1].arrival
+        route = f"{segments[0].from_airport.code}→{segments[-1].to_airport.code}"
+        dep_str = _fmt_dt(first_dep.date, first_dep.time)
+        arr_str = _fmt_dt(last_arr.date, last_arr.time)
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+
+    airlines = sorted({a for a in (getattr(flight_obj, "airlines", None) or []) if a})
+    return {
+        "price_try": int(price),
+        "route": route,
+        "dep": dep_str,
+        "arr": arr_str,
+        "airlines": ", ".join(airlines) or "?",
+        "stops": max(0, len(segments) - 1),
+        "max_layover_min": max(layovers, default=0),
+        "total_duration_min": total_duration_min,
+    }
+
+
+def combine_fast_pair(spec: SearchSpec, outbound: dict, return_leg: dict, url: str = "") -> dict:
+    """Combine one-way outbound and return summaries into an open-jaw result."""
+    return {
+        "key": f"fast:{spec.key}",
+        "source": "fast",
+        "label": spec.label,
+        "out_date": spec.out_date,
+        "ret_date": spec.ret_date,
+        "price_try": int(outbound["price_try"]) + int(return_leg["price_try"]),
+        "outbound": outbound,
+        "return_leg": return_leg,
+        "baggage": [],
+        "url": url,
+    }
+
+
+def _query_fast_flights_leg(
+    from_airport: str,
+    to_airport: str,
+    date_str: str,
+    min_dep_hour: int,
+    max_layover: int,
+    max_total_duration: int,
+) -> dict | None:
+    from fast_flights import FlightQuery, Passengers, create_query, get_flights
+
+    fq_kwargs: dict = {
+        "date": date_str,
+        "from_airport": from_airport,
+        "to_airport": to_airport,
+        "max_duration_minutes": max_total_duration,
+        "min_layover_minutes": 45,
+        "max_layover_minutes": max_layover,
+    }
+    if min_dep_hour > 0:
+        fq_kwargs["earliest_departure_hour"] = min_dep_hour
+
+    query = create_query(
+        flights=[FlightQuery(**fq_kwargs)],
+        trip="one-way",
+        passengers=Passengers(adults=1),
+        language="tr",
+        currency="TRY",
+        carry_on_bags=1,
+    )
+    res = get_flights(query)
+    valid = []
+    for flight_obj in res:
+        parsed = parse_fast_flight(
+            flight_obj,
+            max_layover_minutes=max_layover,
+            max_total_duration_minutes=max_total_duration,
+            min_dep_hour=min_dep_hour,
+            min_layover_minutes=45,
+        )
+        if parsed is not None:
+            valid.append(parsed)
+    if not valid:
+        return None
+    valid.sort(key=lambda x: x["price_try"])
+    return valid[0]
+
+
+def fetch_fast_flights_results(
+    specs: list[SearchSpec],
+    max_layover: int,
+    max_total_duration: int,
+    errors: list[str],
+    leg_fetcher=None,
+) -> list[dict]:
+    """Fetch unique one-way legs via fast-flights and pair them into open-jaw results."""
+    fetcher = leg_fetcher or _query_fast_flights_leg
+    outbound_cache: dict[tuple[str, str, str, int], dict | None] = {}
+    return_cache: dict[tuple[str, str, str], dict | None] = {}
+
+    for spec in specs:
+        out_key = (spec.out_from, spec.out_to, spec.out_date, spec.min_dep_hour)
+        if out_key not in outbound_cache:
+            try:
+                outbound_cache[out_key] = fetcher(
+                    spec.out_from, spec.out_to, spec.out_date, spec.min_dep_hour, max_layover, max_total_duration
+                )
+            except Exception as exc:  # noqa: BLE001 - network/parser errors shouldn't abort remaining legs
+                errors.append(f"fast:{spec.out_from}->{spec.out_to}@{spec.out_date}: {exc}")
+                outbound_cache[out_key] = None
+
+        ret_key = (spec.ret_from, spec.ret_to, spec.ret_date)
+        if ret_key not in return_cache:
+            try:
+                return_cache[ret_key] = fetcher(
+                    spec.ret_from, spec.ret_to, spec.ret_date, 0, max_layover, max_total_duration
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"fast:{spec.ret_from}->{spec.ret_to}@{spec.ret_date}: {exc}")
+                return_cache[ret_key] = None
+
+    results: list[dict] = []
+    for spec in specs:
+        out_leg = outbound_cache.get((spec.out_from, spec.out_to, spec.out_date, spec.min_dep_hour))
+        ret_leg = return_cache.get((spec.ret_from, spec.ret_to, spec.ret_date))
+        if out_leg and ret_leg:
+            results.append(combine_fast_pair(spec, out_leg, ret_leg))
+    return results
+
+
 def _fmt_layover(minutes: int) -> str:
     if minutes <= 0:
         return "Aktarmasız"
@@ -363,9 +547,10 @@ def format_result_block(item: dict) -> str:
     price_str = f"{item['price_try']:,} TL".replace(",", ".")
     out = item["outbound"]
     out_total = f" | Toplam: {_fmt_duration(out.get('total_duration_min', 0))}" if out.get("total_duration_min") else ""
+    price_note = "2x tek yön, bagaj hariç olabilir" if item.get("source") == "fast" else "Kabin bagajı dahil"
     lines = [
         f"• <b>{html.escape(item['label'])}</b> ({html.escape(item['out_date'])} → {html.escape(item['ret_date'])})",
-        f"  Fiyat: <b>{price_str}</b> (Kabin bagajı dahil)",
+        f"  Fiyat: <b>{price_str}</b> ({price_note})",
         (
             f"  Gidiş: <code>{html.escape(out['route'])}</code> | "
             f"{html.escape(out['dep'])} → {html.escape(out['arr'])} | "
@@ -404,63 +589,51 @@ def send_telegram(bot_token: str, chat_id: str, text: str) -> None:
 
 
 def load_history(path: Path) -> dict:
+    default = {
+        "last_alerted_price": {},
+        "monthly_api_calls": {},
+        "last_summary_date": "",
+        "last_summary_dates": {},
+        "runs": [],
+    }
     if not path.exists():
-        return {"last_alerted_price": {}, "monthly_api_calls": {}, "last_summary_date": "", "runs": []}
+        return default
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        data.setdefault("last_alerted_price", {})
-        data.setdefault("monthly_api_calls", {})
-        data.setdefault("last_summary_date", "")
-        data.setdefault("runs", [])
+        for k, v in default.items():
+            data.setdefault(k, v)
+        if data["last_summary_date"] and "serpapi" not in data["last_summary_dates"]:
+            data["last_summary_dates"]["serpapi"] = data["last_summary_date"]
         return data
     except json.JSONDecodeError:
-        return {"last_alerted_price": {}, "monthly_api_calls": {}, "last_summary_date": "", "runs": []}
+        return default
 
 
-def run_tracker(dry_run: bool = False, force_summary: bool = False) -> int:
-    env = load_env(BASE_DIR / ".env")
-    api_key = env.get("SERPAPI_API_KEY", "")
-    bot_token = env.get("TELEGRAM_BOT_TOKEN", "")
-    chat_id = env.get("TELEGRAM_CHAT_ID", "")
-    max_price = int(env.get("MAX_PRICE_TRY", "40000"))
-    max_layover = int(env.get("MAX_LAYOVER_MINUTES", "900"))
-    max_total_duration = int(env.get("MAX_TOTAL_DURATION_MINUTES", "1019"))
-    send_daily_summary = force_summary or env.get("SEND_DAILY_SUMMARY", "true").lower() == "true"
-    initial_drilldown_budget = int(env.get("MAX_DRILLDOWNS_PER_RUN", "4"))
-    monthly_api_limit = int(env.get("MONTHLY_API_LIMIT", "245"))
-
-    if not dry_run and (not api_key or "your_" in api_key):
-        print("HATA: .env icinde SERPAPI_API_KEY tanimli degil.", file=sys.stderr)
-        return 1
-
-    specs = build_search_specs()
-    results: list[dict] = []
-    errors: list[str] = []
-
-    if dry_run:
-        print(f"[DRY-RUN] {len(specs)} kombinasyon hazir:")
-        for s in specs:
-            print(f"  - {s.label} | {s.out_date} ({s.out_times}) -> {s.ret_date}")
-        return 0
-
-    history_path = BASE_DIR / "history.json"
-    history = load_history(history_path)
-    month_key = datetime.now().strftime("%Y-%m")
+def _run_serpapi_source(
+    specs: list[SearchSpec],
+    api_key: str,
+    max_layover: int,
+    max_total_duration: int,
+    max_price: int,
+    initial_drilldown_budget: int,
+    monthly_api_limit: int,
+    history: dict,
+    month_key: str,
+    errors: list[str],
+) -> tuple[list[dict], int, str | None]:
+    """Run SerpApi multi-city checks respecting monthly quota. Returns (results, calls_used, quota_msg)."""
     used_this_month = int(history["monthly_api_calls"].get(month_key, 0))
     remaining_quota = monthly_api_limit - used_this_month
 
     if remaining_quota < len(specs):
         msg = f"⚠️ Aylık SerpApi güvenlik limiti doldu ({used_this_month}/{monthly_api_limit} arama). Bu çalıştırma atlandı."
         print(msg)
-        if bot_token and chat_id and "your_" not in bot_token and history.get("last_quota_warn_month") != month_key:
-            send_telegram(bot_token, chat_id, msg)
-            history["last_quota_warn_month"] = month_key
-            history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
-        return 0
+        return [], 0, msg
 
     drilldown_budget = [min(initial_drilldown_budget, max(0, remaining_quota - len(specs)))]
     budget_start = drilldown_budget[0]
     base_calls = 0
+    results: list[dict] = []
 
     for spec in specs:
         try:
@@ -482,16 +655,31 @@ def run_tracker(dry_run: bool = False, force_summary: bool = False) -> int:
                 max_total_duration_minutes=max_total_duration,
             )
             if item:
+                item.setdefault("source", "serpapi")
                 results.append(item)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
             errors.append(f"{spec.key}: {exc}")
 
     calls_used_now = _count_calls(drilldown_budget, budget_start, base_calls)
     history["monthly_api_calls"][month_key] = used_this_month + calls_used_now
+    return results, calls_used_now, None
 
+
+def _collect_messages_for_source(
+    source_name: str,
+    results: list[dict],
+    history: dict,
+    max_price: int,
+    send_daily_summary: bool,
+    force_summary: bool,
+    now_dt: datetime,
+    quota_label: str = "",
+    has_errors: bool = False,
+) -> tuple[list[str], dict[str, int], bool]:
+    """Build Telegram messages and return (messages, pending_alert_updates, mark_summary_sent)."""
     results.sort(key=lambda r: r["price_try"])
     last_alerted = history["last_alerted_price"]
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_dt.strftime("%Y-%m-%d")
 
     for r in results:
         if r["price_try"] > max_price:
@@ -503,45 +691,167 @@ def run_tracker(dry_run: bool = False, force_summary: bool = False) -> int:
         if d["price_try"] < last_alerted.get(d["key"], float("inf"))
     ]
 
-    messages_to_send: list[str] = []
-    already_summarized_today = history.get("last_summary_date") == today_str
+    summary_dates = history.setdefault("last_summary_dates", {})
+    already_summarized_today = summary_dates.get(source_name) == today_str
     should_send_summary = send_daily_summary and (force_summary or not already_summarized_today)
+    source_tag = "fast-flights (2x Tek Yön)" if source_name == "fast" else "SerpApi (Tek Bilet)"
+
+    messages: list[str] = []
+    pending_alerts: dict[str, int] = {}
+    mark_summary_sent = False
 
     if new_or_cheaper_deals:
         for d in new_or_cheaper_deals:
-            last_alerted[d["key"]] = d["price_try"]
-        header = f"🔥 <b>TAYLAND UÇAK FİYAT ALARMI (≤ {max_price:,} TL)</b>\n".replace(",", ".")
-        messages_to_send.append(header + "\n\n".join(format_result_block(d) for d in new_or_cheaper_deals))
+            pending_alerts[d["key"]] = d["price_try"]
+        header = f"🔥 <b>TAYLAND UÇAK FİYAT ALARMI [{source_tag}] (≤ {max_price:,} TL)</b>\n".replace(",", ".")
+        messages.append(header + "\n\n".join(format_result_block(d) for d in new_or_cheaper_deals))
     elif should_send_summary and results:
         top3 = results[:3]
+        quota_part = f" | {quota_label}" if quota_label else ""
         header = (
-            f"✈️ <b>Günlük Tayland Fiyat Özeti</b> ({datetime.now().strftime('%d.%m.%Y %H:%M')})\n"
-            f"Hedef: ≤ {max_price:,} TL | Ay kotası: {history['monthly_api_calls'][month_key]}/{monthly_api_limit} | En ucuz 3:\n\n"
+            f"✈️ <b>Tayland Fiyat Özeti [{source_tag}]</b> ({now_dt.strftime('%d.%m.%Y %H:%M')})\n"
+            f"Hedef: ≤ {max_price:,} TL{quota_part} | En ucuz 3:\n\n"
         ).replace(",", ".")
-        messages_to_send.append(header + "\n\n".join(format_result_block(r) for r in top3))
-        history["last_summary_date"] = today_str
+        messages.append(header + "\n\n".join(format_result_block(r) for r in top3))
+        mark_summary_sent = True
     elif should_send_summary and not results:
-        messages_to_send.append("⚠️ Bugünkü Tayland uçuş taramasında kriterlere uygun uçuş bulunamadı.")
-        history["last_summary_date"] = today_str
+        if has_errors:
+            messages.append(f"⚠️ [{source_tag}] Tüm sorgular hata verdi; geçici bir erişim sorunu olabilir.")
+        else:
+            messages.append(f"⚠️ [{source_tag}] Tayland uçuş taramasında kriterlere uygun uçuş bulunamadı.")
+            mark_summary_sent = True
+    return messages, pending_alerts, mark_summary_sent
 
+
+def run_tracker(dry_run: bool = False, force_summary: bool = False, source: str = "serpapi") -> int:
+    env = load_env(BASE_DIR / ".env")
+    api_key = env.get("SERPAPI_API_KEY", "")
+    bot_token = env.get("TELEGRAM_BOT_TOKEN", "")
+    chat_id = env.get("TELEGRAM_CHAT_ID", "")
+    max_price = int(env.get("MAX_PRICE_TRY", "40000"))
+    max_layover = int(env.get("MAX_LAYOVER_MINUTES", "900"))
+    max_total_duration = int(env.get("MAX_TOTAL_DURATION_MINUTES", "1019"))
+    send_daily_summary = force_summary or env.get("SEND_DAILY_SUMMARY", "true").lower() == "true"
+    initial_drilldown_budget = int(env.get("MAX_DRILLDOWNS_PER_RUN", "2"))
+    monthly_api_limit = int(env.get("MONTHLY_API_LIMIT", "245"))
+
+    use_serpapi = source in ("serpapi", "both")
+    use_fast = source in ("fast", "both")
+
+    if not dry_run and use_serpapi and (not api_key or "your_" in api_key):
+        print("HATA: .env icinde SERPAPI_API_KEY tanimli degil.", file=sys.stderr)
+        return 1
+
+    specs = build_search_specs()
+    if dry_run:
+        print(f"[DRY-RUN | source={source}] {len(specs)} kombinasyon hazir:")
+        for s in specs:
+            print(f"  - {s.label} | {s.out_date} ({s.out_times}) -> {s.ret_date}")
+        return 0
+
+    now_dt = now_trt()
+    month_key = now_dt.strftime("%Y-%m")
+    today_str = now_dt.strftime("%Y-%m-%d")
+    history_path = BASE_DIR / "history.json"
+    history = load_history(history_path)
+    errors: list[str] = []
+    pending_dispatches: list[tuple[str, str, dict[str, int], bool]] = []
+    all_results: list[dict] = []
+    calls_used_now = 0
+
+    if use_serpapi:
+        serp_errors_start = len(errors)
+        serp_results, calls_used_now, quota_msg = _run_serpapi_source(
+            specs=specs,
+            api_key=api_key,
+            max_layover=max_layover,
+            max_total_duration=max_total_duration,
+            max_price=max_price,
+            initial_drilldown_budget=initial_drilldown_budget,
+            monthly_api_limit=monthly_api_limit,
+            history=history,
+            month_key=month_key,
+            errors=errors,
+        )
+        if quota_msg is not None:
+            if bot_token and chat_id and "your_" not in bot_token and history.get("last_quota_warn_month") != month_key:
+                try:
+                    send_telegram(bot_token, chat_id, quota_msg)
+                    history["last_quota_warn_month"] = month_key
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"telegram_quota_warn: {exc}")
+            if not use_fast:
+                history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+                if errors:
+                    print("Uyarilar:", "; ".join(errors), file=sys.stderr)
+                return 0
+        else:
+            all_results.extend(serp_results)
+            quota_label = f"Ay kotası: {history['monthly_api_calls'][month_key]}/{monthly_api_limit}"
+            msgs, alerts, mark_sum = _collect_messages_for_source(
+                "serpapi",
+                serp_results,
+                history,
+                max_price,
+                send_daily_summary,
+                force_summary,
+                now_dt,
+                quota_label,
+                has_errors=len(errors) > serp_errors_start,
+            )
+            for m in msgs:
+                pending_dispatches.append(("serpapi", m, alerts, mark_sum))
+
+    if use_fast:
+        fast_errors_start = len(errors)
+        fast_results = fetch_fast_flights_results(specs, max_layover, max_total_duration, errors)
+        all_results.extend(fast_results)
+        msgs, alerts, mark_sum = _collect_messages_for_source(
+            "fast",
+            fast_results,
+            history,
+            max_price,
+            send_daily_summary,
+            force_summary,
+            now_dt,
+            has_errors=len(errors) > fast_errors_start,
+        )
+        for m in msgs:
+            pending_dispatches.append(("fast", m, alerts, mark_sum))
+
+    for src_name, msg, alerts, mark_sum in pending_dispatches:
+        delivered = False
+        if bot_token and chat_id and "your_" not in bot_token:
+            try:
+                send_telegram(bot_token, chat_id, msg)
+                delivered = True
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"telegram_send: {exc}")
+        else:
+            print(msg)
+            delivered = True
+
+        if delivered:
+            history["last_alerted_price"].update(alerts)
+            if mark_sum:
+                history.setdefault("last_summary_dates", {})[src_name] = today_str
+                if src_name == "serpapi":
+                    history["last_summary_date"] = today_str
+
+    all_results.sort(key=lambda r: r["price_try"])
     history["runs"].append(
         {
-            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "timestamp": now_dt.isoformat(timespec="seconds"),
+            "source": source,
             "checked": len(specs),
             "api_calls": calls_used_now,
-            "found": len(results),
-            "cheapest_try": results[0]["price_try"] if results else None,
+            "found": len(all_results),
+            "cheapest_try": all_results[0]["price_try"] if all_results else None,
             "errors": errors,
         }
     )
     history["runs"] = history["runs"][-60:]
     history_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    for msg in messages_to_send:
-        if bot_token and chat_id and "your_" not in bot_token:
-            send_telegram(bot_token, chat_id, msg)
-        else:
-            print(msg)
 
     if errors:
         print("Uyarilar:", "; ".join(errors), file=sys.stderr)
@@ -552,8 +862,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Tayland 2027 ucus fiyat takip sistemi")
     parser.add_argument("--dry-run", action="store_true", help="API cagrisi yapmadan kombinasyonlari listele")
     parser.add_argument("--summary", action="store_true", help="Esik altinda olmasa bile Telegram ozeti gonder")
+    parser.add_argument(
+        "--source",
+        choices=("serpapi", "fast", "both"),
+        default="serpapi",
+        help="Veri kaynagi: serpapi (tek bilet), fast (kotasiz one-way), both (hibrit)",
+    )
     args = parser.parse_args()
-    return run_tracker(dry_run=args.dry_run, force_summary=args.summary)
+    return run_tracker(dry_run=args.dry_run, force_summary=args.summary, source=args.source)
 
 
 if __name__ == "__main__":
