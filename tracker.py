@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -453,9 +454,22 @@ def _query_fast_flights_leg(
         flights=[FlightQuery(date=date_str, from_airport=from_airport, to_airport=to_airport)],
         trip="one-way",
         passengers=Passengers(adults=1),
+        language="en",
         currency="TRY",
     )
-    res = get_flights(query)
+    res = None
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            res = get_flights(query)
+            break
+        except (AttributeError, IndexError, Exception) as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(2.0)
+    if res is None:
+        assert last_exc is not None
+        raise last_exc
     valid = []
     for flight_obj in res:
         parsed = parse_fast_flight(
@@ -479,6 +493,7 @@ def fetch_fast_flights_results(
     max_total_duration: int,
     errors: list[str],
     leg_fetcher=None,
+    leg_delay_seconds: float = 1.0,
 ) -> list[dict]:
     """Fetch unique one-way legs via fast-flights and pair them into open-jaw results."""
     fetcher = leg_fetcher or _query_fast_flights_leg
@@ -488,6 +503,8 @@ def fetch_fast_flights_results(
     for spec in specs:
         out_key = (spec.out_from, spec.out_to, spec.out_date, spec.min_dep_hour)
         if out_key not in outbound_cache:
+            if (outbound_cache or return_cache) and leg_delay_seconds > 0:
+                time.sleep(leg_delay_seconds)
             try:
                 outbound_cache[out_key] = fetcher(
                     spec.out_from, spec.out_to, spec.out_date, spec.min_dep_hour, max_layover, max_total_duration
@@ -498,6 +515,8 @@ def fetch_fast_flights_results(
 
         ret_key = (spec.ret_from, spec.ret_to, spec.ret_date)
         if ret_key not in return_cache:
+            if (outbound_cache or return_cache) and leg_delay_seconds > 0:
+                time.sleep(leg_delay_seconds)
             try:
                 return_cache[ret_key] = fetcher(
                     spec.ret_from, spec.ret_to, spec.ret_date, 0, max_layover, max_total_duration

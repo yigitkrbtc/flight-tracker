@@ -281,7 +281,9 @@ class TrackerTests(unittest.TestCase):
 
         specs = tracker.build_search_specs()
         errors: list[str] = []
-        results = tracker.fetch_fast_flights_results(specs, 900, 1019, errors, leg_fetcher=fake_leg_fetcher)
+        results = tracker.fetch_fast_flights_results(
+            specs, 900, 1019, errors, leg_fetcher=fake_leg_fetcher, leg_delay_seconds=0.0
+        )
         self.assertEqual(len(calls), 8)
         self.assertEqual(len(results), 8)
         self.assertEqual(errors, [])
