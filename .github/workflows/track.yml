@@ -2,10 +2,6 @@ name: Thailand Flight Tracker
 
 on:
   schedule:
-    # fast-flights (kotasiz): her gun 3 kez (08:00, 14:00, 21:00 TRT)
-    - cron: "0 5 * * *"
-    - cron: "0 11 * * *"
-    - cron: "0 18 * * *"
     # SerpApi (tek bilet): kalan 215 kotayi eritmek icin gunde 2 kez (06:00, 15:30 TRT)
     # Ocak ayindan itibaren aylik 250 kota icin gunde 1 kez (orn. "30 12 * * *") birakabilirsiniz.
     - cron: "0 3 * * *"
@@ -13,13 +9,14 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: "Data source (fast | serpapi | both)"
+        description: "Data source (searchapi | serpapi | fast | both)"
         required: false
-        default: "fast"
+        default: "searchapi"
         type: choice
         options:
-          - fast
+          - searchapi
           - serpapi
+          - fast
           - both
       force_summary:
         description: "Send Telegram summary even if price is above threshold"
@@ -63,6 +60,7 @@ jobs:
       - name: Run flight tracker
         env:
           SERPAPI_API_KEY: ${{ secrets.SERPAPI_API_KEY }}
+          SEARCHAPI_API_KEY: ${{ secrets.SEARCHAPI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           MAX_PRICE_TRY: "40000"

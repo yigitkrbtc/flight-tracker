@@ -70,13 +70,13 @@ export default {
         body: JSON.stringify({
           ref,
           inputs: {
-            source: "fast",
+            source: "searchapi",
             force_summary: "true",
           },
         }),
       });
       replyText = ghResp.ok
-        ? "⏳ Kotasız (fast-flights) tarama başlatıldı, özet 1–2 dk içinde gelecek."
+        ? "⏳ SearchApi.io taraması başlatıldı, özet 1–2 dk içinde gelecek."
         : `⚠️ GitHub Actions tetiklenemedi (HTTP ${ghResp.status}).`;
     } catch {
       replyText = "⚠️ GitHub Actions bağlantısı kurulamadı.";

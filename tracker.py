@@ -503,6 +503,94 @@ def _query_fast_flights_leg(
     return valid[0]
 
 
+def parse_searchapi_flight(
+    flight_obj,
+    max_layover_minutes: int,
+    max_total_duration_minutes: int,
+    min_dep_hour: int = 0,
+    min_layover_minutes: int = 45,
+) -> dict | None:
+    """Validate and summarize a fast-flights SearchApi Flight object."""
+    price = getattr(flight_obj, "price", None)
+    if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
+        return None
+
+    segments = getattr(flight_obj, "segments", None) or []
+    if not segments:
+        return None
+
+    try:
+        dep_time = segments[0].departure.time
+        dep_hour = int(dep_time.split(":")[0])
+        if min_dep_hour > 0 and dep_hour < min_dep_hour:
+            return None
+
+        total_duration_min = int(getattr(flight_obj, "duration_min", 0) or 0)
+        if total_duration_min <= 0 or total_duration_min > max_total_duration_minutes:
+            return None
+
+        layovers = getattr(flight_obj, "layovers", None) or []
+        layover_mins = [int(getattr(lv, "duration_min", 0) or 0) for lv in layovers]
+        if any(m < min_layover_minutes or m > max_layover_minutes for m in layover_mins):
+            return None
+
+        first_dep = segments[0].departure
+        last_arr = segments[-1].arrival
+        route = f"{first_dep.code}→{last_arr.code}"
+        dep_str = f"{first_dep.date} {first_dep.time}"
+        arr_str = f"{last_arr.date} {last_arr.time}"
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+
+    return {
+        "price_try": int(price),
+        "route": route,
+        "dep": dep_str,
+        "arr": arr_str,
+        "airlines": getattr(flight_obj, "airlines", "") or "?",
+        "stops": len(layovers),
+        "max_layover_min": max(layover_mins, default=0),
+        "total_duration_min": total_duration_min,
+    }
+
+
+def _query_searchapi_leg(
+    from_airport: str,
+    to_airport: str,
+    date_str: str,
+    min_dep_hour: int,
+    max_layover: int,
+    max_total_duration: int,
+    api_key: str,
+) -> dict | None:
+    from fast_flights import FlightQuery, Passengers, create_query, get_flights
+    from fast_flights.integrations.searchapi import SearchApi
+
+    query = create_query(
+        flights=[FlightQuery(date=date_str, from_airport=from_airport, to_airport=to_airport)],
+        trip="one-way",
+        passengers=Passengers(adults=1),
+        language="en",
+        currency="TRY",
+    )
+    res = get_flights(query, integration=SearchApi(api_key=api_key))
+    valid = []
+    for flight_obj in res.flights:
+        parsed = parse_searchapi_flight(
+            flight_obj,
+            max_layover_minutes=max_layover,
+            max_total_duration_minutes=max_total_duration,
+            min_dep_hour=min_dep_hour,
+            min_layover_minutes=45,
+        )
+        if parsed is not None:
+            valid.append(parsed)
+    if not valid:
+        return None
+    valid.sort(key=lambda x: x["price_try"])
+    return valid[0]
+
+
 def fetch_fast_flights_results(
     specs: list[SearchSpec],
     max_layover: int,
@@ -569,7 +657,7 @@ def format_result_block(item: dict) -> str:
     price_str = f"{item['price_try']:,} TL".replace(",", ".")
     out = item["outbound"]
     out_total = f" | Toplam: {_fmt_duration(out.get('total_duration_min', 0))}" if out.get("total_duration_min") else ""
-    price_note = "2x tek yön, bagaj hariç olabilir" if item.get("source") == "fast" else "Kabin bagajı dahil"
+    price_note = "2x tek yön, bagaj hariç olabilir" if item.get("source") in ("fast", "searchapi") else "Kabin bagajı dahil"
     lines = [
         f"• <b>{html.escape(item['label'])}</b> ({html.escape(item['out_date'])} → {html.escape(item['ret_date'])})",
         f"  Fiyat: <b>{price_str}</b> ({price_note})",
@@ -716,7 +804,11 @@ def _collect_messages_for_source(
     summary_dates = history.setdefault("last_summary_dates", {})
     already_summarized_today = summary_dates.get(source_name) == today_str
     should_send_summary = send_daily_summary and (force_summary or not already_summarized_today)
-    source_tag = "fast-flights (2x Tek Yön)" if source_name == "fast" else "SerpApi (Tek Bilet)"
+    source_tag = {
+        "fast": "fast-flights (2x Tek Yön)",
+        "searchapi": "SearchApi.io (2x Tek Yön)",
+        "serpapi": "SerpApi (Tek Bilet)",
+    }.get(source_name, source_name)
 
     messages: list[str] = []
     pending_alerts: dict[str, int] = {}
@@ -748,6 +840,7 @@ def _collect_messages_for_source(
 def run_tracker(dry_run: bool = False, force_summary: bool = False, source: str = "serpapi") -> int:
     env = load_env(BASE_DIR / ".env")
     api_key = env.get("SERPAPI_API_KEY", "")
+    searchapi_key = env.get("SEARCHAPI_API_KEY", "") or env.get("SEARCHAPI_KEY", "")
     bot_token = env.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = env.get("TELEGRAM_CHAT_ID", "")
     max_price = int(env.get("MAX_PRICE_TRY", "40000"))
@@ -759,9 +852,14 @@ def run_tracker(dry_run: bool = False, force_summary: bool = False, source: str 
 
     use_serpapi = source in ("serpapi", "both")
     use_fast = source in ("fast", "both")
+    use_searchapi = source == "searchapi"
 
     if not dry_run and use_serpapi and (not api_key or "your_" in api_key):
         print("HATA: .env icinde SERPAPI_API_KEY tanimli degil.", file=sys.stderr)
+        return 1
+
+    if not dry_run and use_searchapi and (not searchapi_key or "your_" in searchapi_key):
+        print("HATA: .env / Secrets icinde SEARCHAPI_API_KEY tanimli degil.", file=sys.stderr)
         return 1
 
     specs = build_search_specs()
@@ -841,6 +939,35 @@ def run_tracker(dry_run: bool = False, force_summary: bool = False, source: str 
         for m in msgs:
             pending_dispatches.append(("fast", m, alerts, mark_sum))
 
+    if use_searchapi:
+        sapi_errors_start = len(errors)
+        sapi_results = fetch_fast_flights_results(
+            specs,
+            max_layover,
+            max_total_duration,
+            errors,
+            leg_fetcher=lambda f, t, d, mh, ml, md: _query_searchapi_leg(
+                f, t, d, mh, ml, md, searchapi_key
+            ),
+            leg_delay_seconds=0.0,
+        )
+        for item in sapi_results:
+            item["source"] = "searchapi"
+            item["key"] = item["key"].replace("fast:", "searchapi:", 1)
+        all_results.extend(sapi_results)
+        msgs, alerts, mark_sum = _collect_messages_for_source(
+            "searchapi",
+            sapi_results,
+            history,
+            max_price,
+            send_daily_summary,
+            force_summary,
+            now_dt,
+            has_errors=len(errors) > sapi_errors_start,
+        )
+        for m in msgs:
+            pending_dispatches.append(("searchapi", m, alerts, mark_sum))
+
     for src_name, msg, alerts, mark_sum in pending_dispatches:
         delivered = False
         if bot_token and chat_id and "your_" not in bot_token:
@@ -886,9 +1013,9 @@ def main() -> int:
     parser.add_argument("--summary", action="store_true", help="Esik altinda olmasa bile Telegram ozeti gonder")
     parser.add_argument(
         "--source",
-        choices=("serpapi", "fast", "both"),
+        choices=("serpapi", "fast", "searchapi", "both"),
         default="serpapi",
-        help="Veri kaynagi: serpapi (tek bilet), fast (kotasiz one-way), both (hibrit)",
+        help="Veri kaynagi: serpapi (tek bilet), fast (kotasiz one-way), searchapi (SearchApi.io one-way), both (hibrit)",
     )
     args = parser.parse_args()
     return run_tracker(dry_run=args.dry_run, force_summary=args.summary, source=args.source)

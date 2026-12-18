@@ -364,6 +364,38 @@ class TrackerTests(unittest.TestCase):
             self.assertNotIn("fast", history2["last_summary_dates"])
             self.assertEqual(mock_tg.call_count, 1)
 
+    def test_parse_searchapi_flight_filters_and_formats(self) -> None:
+        seg1 = SimpleNamespace(
+            departure=SimpleNamespace(code="IST", date="2027-03-05", time="22:30"),
+            arrival=SimpleNamespace(code="DOH", date="2027-03-06", time="02:30"),
+        )
+        seg2 = SimpleNamespace(
+            departure=SimpleNamespace(code="DOH", date="2027-03-06", time="05:00"),
+            arrival=SimpleNamespace(code="BKK", date="2027-03-06", time="15:00"),
+        )
+        good = SimpleNamespace(
+            price=19500,
+            airlines="Qatar Airways",
+            duration_min=750,
+            segments=[seg1, seg2],
+            layovers=[SimpleNamespace(duration_min=150)],
+        )
+        parsed = tracker.parse_searchapi_flight(good, max_layover_minutes=900, max_total_duration_minutes=1019, min_dep_hour=22)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["price_try"], 19500)
+        self.assertEqual(parsed["route"], "IST→BKK")
+        self.assertEqual(parsed["max_layover_min"], 150)
+
+        short_layover = SimpleNamespace(
+            price=18000,
+            airlines="X",
+            duration_min=600,
+            segments=[seg1, seg2],
+            layovers=[SimpleNamespace(duration_min=30)],
+        )
+        self.assertIsNone(tracker.parse_searchapi_flight(short_layover, 900, 1019, 22))
+
 
 if __name__ == "__main__":
     unittest.main()
